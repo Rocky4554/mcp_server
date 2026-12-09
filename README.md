@@ -37,8 +37,30 @@ Self-check: `.venv/bin/python test_e2e.py` (starts and stops both servers itself
 | `list_orders` | `status?: pending\|shipped\|delivered` | `OrderList {count, orders[]}` |
 | `create_order` | `item: str (1-200)`, `quantity: int (1-100)` | `Order {id, item, quantity, status}` |
 
+### rag_project tools
+
+These call the `rag_project` Express server (`RAG_URL`, default `http://localhost:3000`). It uses its own cookie login, so the MCP server signs in once as a service account and reuses the cookie, logging in again on a 401.
+
+```bash
+RAG_EMAIL=you@example.com RAG_PASSWORD=... .venv/bin/python mcp_server.py
+```
+
+| Tool | Input | Output |
+|---|---|---|
+| `list_documents` | none | `{count, documents[{sessionId, originalName, chunkCount, createdAt}]}` |
+| `ask_document` | `session_id`, `question` | `{answer, route}` |
+| `summarize_document` | `session_id` | `{summary}` (audio dropped) |
+| `generate_quiz` | `session_id`, `topic?`, `num_questions? (1-20)` | `{quiz[]}` |
+| `list_interview_results` | `document_id?` | `{count, records[]}` |
+| `list_quiz_results` | `document_id?` | `{count, records[]}` |
+| `get_activity` | `limit? (1-100)` | `{count, records[]}` |
+| `add_text_document` | `text`, `title?` | `{sessionId, message}` |
+
+Not exposed: delete document, interview start, LiveKit/Deepgram tokens, auth and password routes.
+
 ## Demo shortcuts (change before production)
 
+- Every MCP user acts as the one `RAG_EMAIL` account.
 - Users, clients, codes and tokens are in memory. A restart signs everyone out.
 - There are no refresh tokens, so users sign in again after 1 hour.
 - The MCP server forwards the user's token to the backend. That's fine here because the backend issued it. For a third-party API, use token exchange (RFC 8693).

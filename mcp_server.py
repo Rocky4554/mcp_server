@@ -12,7 +12,8 @@ Run: .venv/bin/python mcp_server.py   (http://localhost:8001/mcp, needs backend.
 """
 
 import os
-from typing import Annotated, Literal
+import re
+from typing import Annotated, Any, Literal
 
 import httpx2
 from pydantic import AnyHttpUrl, BaseModel, Field
@@ -59,7 +60,8 @@ class IntrospectionTokenVerifier(TokenVerifier):
 
 mcp = MCPServer(
     "backend-orders",
-    instructions="Read the signed-in user's profile and orders, and place new orders.",
+    instructions="Read the signed-in user's profile and orders, and place new orders. "
+    "Also work with rag_project documents: list them, ask questions, summarize, make quizzes, read history.",
     token_verifier=IntrospectionTokenVerifier(),
     auth=AuthSettings(
         issuer_url=AnyHttpUrl(BACKEND_URL),
@@ -130,6 +132,151 @@ async def create_order(
     quantity: Annotated[int, Field(ge=1, le=100, description="How many, 1-100")],
 ) -> Order:
     return Order.model_validate(await call_backend("POST", "/api/orders", json={"item": item, "quantity": quantity}))
+
+
+# ---- rag_project tools -------------------------------------------------------------------------
+# rag_project authenticates with its own JWT cookie (not our OAuth token), so we log in once with a
+# service account and reuse the cookie.
+# shortcut: every MCP user acts as this one rag account; upgrade to per-user mapping if others connect.
+RAG_URL = os.environ.get("RAG_URL", "http://localhost:3000")
+RAG_EMAIL = os.environ.get("RAG_EMAIL", "")
+RAG_PASSWORD = os.environ.get("RAG_PASSWORD", "")
+_rag_cookie: str | None = None
+
+
+async def _rag_login(http: httpx2.AsyncClient) -> str:
+    if not RAG_EMAIL or not RAG_PASSWORD:
+        raise BackendError("Set RAG_EMAIL and RAG_PASSWORD for the MCP server")
+    resp = await http.post("/api/auth/login", json={"email": RAG_EMAIL, "password": RAG_PASSWORD})
+    if resp.status_code != 200:
+        raise BackendError(f"rag_project login failed ({resp.status_code})")
+    # Read Set-Cookie by hand: the cookie is `secure` in production and a cookie jar would drop it.
+    for header in resp.headers.get_list("set-cookie"):
+        if m := re.match(r"access_token=([^;]+)", header):
+            return m.group(1)
+    raise BackendError("rag_project login returned no access_token cookie")
+
+
+async def call_rag(method: str, path: str, **kwargs) -> dict | list:
+    global _rag_cookie
+    # LLM + vector search + (for summary) TTS can be slow, so the timeout is long.
+    async with httpx2.AsyncClient(base_url=RAG_URL, timeout=120) as http:
+        for attempt in (1, 2):
+            if _rag_cookie is None:
+                _rag_cookie = await _rag_login(http)
+            resp = await http.request(method, path, headers={"Cookie": f"access_token={_rag_cookie}"}, **kwargs)
+            if resp.status_code == 401 and attempt == 1:  # expired cookie: log in again once
+                _rag_cookie = None
+                continue
+            break
+    try:
+        body = resp.json()
+    except ValueError:  # Express sends HTML for unknown routes
+        body = {"error": resp.text[:200]}
+    if resp.status_code >= 400:
+        raise BackendError(f"rag_project error {resp.status_code}: {body.get('error', body)}")
+    return body
+
+
+SessionId = Annotated[str, Field(min_length=1, description="Document sessionId from list_documents")]
+
+
+class RagDocument(BaseModel):
+    sessionId: str
+    originalName: str | None = None
+    chunkCount: int | None = None
+    createdAt: str | None = None
+
+
+class RagDocumentList(BaseModel):
+    count: int
+    documents: list[RagDocument]
+
+
+class RagAnswer(BaseModel):
+    answer: str
+    route: str | None = Field(default=None, description="How rag_project routed the question")
+
+
+class RagSummary(BaseModel):
+    summary: str
+
+
+class RagQuiz(BaseModel):
+    quiz: list[dict[str, Any]] = Field(description="Multiple-choice questions as returned by rag_project")
+
+
+class RagRecords(BaseModel):
+    count: int
+    records: list[dict[str, Any]]
+
+
+class RagNewDocument(BaseModel):
+    sessionId: str
+    message: str
+
+
+@mcp.tool(description="List the documents uploaded to rag_project. Use the sessionId with the other rag tools.")
+async def list_documents() -> RagDocumentList:
+    docs = [RagDocument.model_validate(d) for d in (await call_rag("GET", "/api/history/documents"))["documents"]]
+    return RagDocumentList(count=len(docs), documents=docs)
+
+
+@mcp.tool(description="Ask a question about a document (RAG over its content).")
+async def ask_document(
+    session_id: SessionId,
+    question: Annotated[str, Field(min_length=1, max_length=2000)],
+) -> RagAnswer:
+    return RagAnswer.model_validate(await call_rag("POST", "/api/chat", json={"sessionId": session_id, "question": question}))
+
+
+@mcp.tool(description="Summarize a document. Returns text only (the audio rag_project also generates is dropped).")
+async def summarize_document(session_id: SessionId) -> RagSummary:
+    # Drops the base64 audio on purpose: it is large and useless to a text client.
+    data = await call_rag("POST", "/api/summary", json={"sessionId": session_id})
+    return RagSummary(summary=data["summary"])
+
+
+@mcp.tool(description="Generate a multiple-choice quiz from a document. This is saved to the quiz history.")
+async def generate_quiz(
+    session_id: SessionId,
+    topic: Annotated[str | None, Field(max_length=200, description="Focus topic; default is general")] = None,
+    num_questions: Annotated[int, Field(ge=1, le=20, description="How many questions")] = 5,
+) -> RagQuiz:
+    body: dict[str, Any] = {"sessionId": session_id, "numQuestions": num_questions}
+    if topic:
+        body["topic"] = topic
+    return RagQuiz.model_validate(await call_rag("POST", "/api/quiz", json=body))
+
+
+@mcp.tool(description="List past interview results, optionally only for one document (by document id, not sessionId).")
+async def list_interview_results(
+    document_id: Annotated[str | None, Field(description="Filter by document id")] = None,
+) -> RagRecords:
+    results = (await call_rag("GET", "/api/history/interviews", params={"documentId": document_id} if document_id else {}))["results"]
+    return RagRecords(count=len(results), records=results)
+
+
+@mcp.tool(description="List past quiz results, optionally only for one document (by document id, not sessionId).")
+async def list_quiz_results(
+    document_id: Annotated[str | None, Field(description="Filter by document id")] = None,
+) -> RagRecords:
+    results = (await call_rag("GET", "/api/history/quizzes", params={"documentId": document_id} if document_id else {}))["results"]
+    return RagRecords(count=len(results), records=results)
+
+
+@mcp.tool(description="Get the recent activity log of the rag_project account.")
+async def get_activity(limit: Annotated[int, Field(ge=1, le=100)] = 20) -> RagRecords:
+    items = (await call_rag("GET", "/api/history/activity", params={"limit": limit}))["activity"]
+    return RagRecords(count=len(items), records=items)
+
+
+@mcp.tool(description="Add pasted text to rag_project as a new document. Returns its sessionId.")
+async def add_text_document(
+    text: Annotated[str, Field(min_length=1, max_length=500_000)],
+    title: Annotated[str, Field(max_length=200)] = "Pasted Text",
+) -> RagNewDocument:
+    return RagNewDocument.model_validate(await call_rag("POST", "/api/upload/text", json={"text": text, "title": title}))
 
 
 if __name__ == "__main__":

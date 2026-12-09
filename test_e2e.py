@@ -125,7 +125,11 @@ async def checks() -> None:
         ok(f"client registered (client_id={storage.client_info.client_id}) and received a backend token")
 
         tools = {t.name: t for t in (await client.list_tools()).tools}
-        assert set(tools) == {"get_my_profile", "list_orders", "create_order"}, tools
+        assert set(tools) == {
+            "get_my_profile", "list_orders", "create_order",
+            "list_documents", "ask_document", "summarize_document", "generate_quiz",
+            "list_interview_results", "list_quiz_results", "get_activity", "add_text_document",
+        }, tools
         for t in tools.values():
             assert t.input_schema and t.output_schema, t.name
         assert tools["create_order"].input_schema["properties"]["quantity"]["maximum"] == 100
