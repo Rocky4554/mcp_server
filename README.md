@@ -27,7 +27,19 @@ MCP client ──(1) call /mcp, no token─────────────�
 .venv/bin/python client.py       # terminal 3, sign in as demo / demo123
 ```
 
-Self-check: `.venv/bin/python test_e2e.py` (starts and stops both servers itself).
+Self-check: `.venv/bin/python test_e2e.py` (starts and stops both servers itself). Ports 9000, 8001 and 3030 must be free, so stop any running dev servers first. It does not exercise the rag_project tools.
+
+## Configuration
+
+| Variable | Used by | Default |
+|---|---|---|
+| `BACKEND_URL` | `backend.py`, `mcp_server.py` | `http://localhost:9000` |
+| `MCP_URL` | `mcp_server.py` | `http://localhost:8001/mcp` |
+| `RAG_URL` | `mcp_server.py` | `http://localhost:3000` |
+| `RAG_EMAIL`, `RAG_PASSWORD` | `mcp_server.py` | unset (rag tools fail without them) |
+| `INTROSPECTION_SECRET` | `backend.py`, `mcp_server.py` | dev value, must match on both |
+
+`client.py` listens on `localhost:3030` for the OAuth redirect. Clients must send the RFC 8707 `resource` parameter, or the MCP server rejects their tokens. Token revocation (`/revoke`) is enabled but not covered by the tests.
 
 ## Tools
 
